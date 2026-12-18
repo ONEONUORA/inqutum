@@ -30,6 +30,16 @@ export interface EmailDelivery {
   createdAt: Date;
   updatedAt: Date;
   sentAt?: Date;
+  dedupeKey?: string;
+  providerMessageId?: string;
+  deliveryReceipt?: EmailDeliveryReceipt;
+}
+
+export interface EmailDeliveryReceipt {
+  provider: 'mock' | 'smtp';
+  messageId: string;
+  receivedAt: Date;
+  attempts: number;
 }
 
 export interface EnqueueEmailInput {
@@ -40,6 +50,7 @@ export interface EnqueueEmailInput {
   subject: string;
   payload?: Record<string, any>;
   maxAttempts?: number;
+  dedupeKey?: string;
 }
 
 export interface EmailDeliveryFilter {

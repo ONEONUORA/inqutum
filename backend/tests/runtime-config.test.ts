@@ -6,8 +6,22 @@ import {
   deploymentReadiness,
   simulationAllowed,
 } from '../src/config/runtime.ts';
+import { healthPayload, publicHealthDependencies } from '../src/health.ts';
 
 describe('production runtime config', () => {
+  it('publishes dependency details while preserving the health status contract', () => {
+    const payload = healthPayload('postgres');
+    assert.equal(payload.status, 'ok');
+    assert.ok(payload.dependencies.database);
+    assert.ok(payload.dependencies.stellar);
+    assert.ok(payload.dependencies.emailQueue);
+
+    const dependencies = publicHealthDependencies('postgres', {
+      STELLAR_NETWORK: 'PUBLIC',
+      STELLAR_HORIZON_URL: 'http://insecure-horizon.example',
+    });
+    assert.equal(dependencies.stellar.status, 'down');
+  });
   const production = {
     NODE_ENV: 'production',
     FRONTEND_URL: 'https://quittance.vercel.app/',

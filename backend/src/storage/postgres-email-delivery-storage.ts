@@ -9,6 +9,7 @@ import type {
 import type { EmailDeliveryStorage } from './email-delivery-storage';
 
 function mapRowToDelivery(row: any): EmailDelivery {
+  const receiptMessageId = row.provider_message_id || undefined;
   return {
     id: row.id,
     invoiceId: row.invoice_id,
@@ -27,6 +28,14 @@ function mapRowToDelivery(row: any): EmailDelivery {
     createdAt: new Date(row.created_at),
     updatedAt: new Date(row.updated_at),
     sentAt: row.sent_at ? new Date(row.sent_at) : undefined,
+    dedupeKey: row.dedupe_key || undefined,
+    providerMessageId: receiptMessageId,
+    deliveryReceipt: receiptMessageId ? {
+      provider: 'smtp',
+      messageId: receiptMessageId,
+      receivedAt: row.sent_at ? new Date(row.sent_at) : new Date(row.updated_at),
+      attempts: parseInt(row.attempts, 10) || 0,
+    } : undefined,
   };
 }
 
@@ -42,11 +51,17 @@ export class PostgresEmailDeliveryStorage implements EmailDeliveryStorage {
     input: EnqueueEmailInput,
     initialStatus: EmailDeliveryStatus = 'PENDING'
   ): Promise<EmailDelivery> {
+    if (input.dedupeKey) {
+      const existing = await this.findByDedupeKey(input.dedupeKey);
+      if (existing) return existing;
+    }
+
     const text = `
       INSERT INTO email_deliveries (
         invoice_id, recipient_email, sender_wallet, email_type, subject,
-        status, attempts, max_attempts, next_attempt_at, is_retryable, payload
-      ) VALUES ($1, $2, $3, $4, $5, $6, 0, $7, NOW(), TRUE, $8)
+        status, attempts, max_attempts, next_attempt_at, is_retryable, payload, dedupe_key
+      ) VALUES ($1, $2, $3, $4, $5, $6, 0, $7, NOW(), TRUE, $8, $9)
+      ON CONFLICT (dedupe_key) WHERE dedupe_key IS NOT NULL DO NOTHING
       RETURNING *;
     `;
     const params = [
@@ -58,9 +73,20 @@ export class PostgresEmailDeliveryStorage implements EmailDeliveryStorage {
       initialStatus,
       input.maxAttempts ?? 5,
       JSON.stringify(input.payload || {}),
+      input.dedupeKey?.trim() || null,
     ];
 
     const res = await this.db.query(text, params);
+    if (res.rows.length === 0 && input.dedupeKey) return (await this.findByDedupeKey(input.dedupeKey))!;
+    return mapRowToDelivery(res.rows[0]);
+  }
+
+  public async findByDedupeKey(dedupeKey: string): Promise<EmailDelivery | null> {
+    const res = await this.db.query(
+      'SELECT * FROM email_deliveries WHERE dedupe_key = $1 LIMIT 1;',
+      [dedupeKey]
+    );
+    if (res.rows.length === 0) return null;
     return mapRowToDelivery(res.rows[0]);
   }
 
@@ -119,6 +145,8 @@ export class PostgresEmailDeliveryStorage implements EmailDeliveryStorage {
       nextAttemptAt?: Date;
       lastAttemptAt?: Date;
       sentAt?: Date;
+      providerMessageId?: string;
+      deliveryReceipt?: import('../types/email').EmailDeliveryReceipt;
     }
   ): Promise<EmailDelivery | null> {
     const text = `
@@ -130,6 +158,7 @@ export class PostgresEmailDeliveryStorage implements EmailDeliveryStorage {
           next_attempt_at = COALESCE($5, next_attempt_at),
           last_attempt_at = COALESCE($6, last_attempt_at),
           sent_at = COALESCE($7, sent_at),
+          provider_message_id = COALESCE($9, provider_message_id),
           updated_at = NOW()
       WHERE id = $8
       RETURNING *;
@@ -143,6 +172,7 @@ export class PostgresEmailDeliveryStorage implements EmailDeliveryStorage {
       update.lastAttemptAt ? update.lastAttemptAt.toISOString() : null,
       update.sentAt ? update.sentAt.toISOString() : null,
       id,
+      update.providerMessageId || null,
     ];
 
     const res = await this.db.query(text, params);

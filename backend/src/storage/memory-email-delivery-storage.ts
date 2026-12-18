@@ -16,6 +16,12 @@ export class MemoryEmailDeliveryStorage implements EmailDeliveryStorage {
     initialStatus: EmailDeliveryStatus = 'PENDING'
   ): Promise<EmailDelivery> {
     const now = new Date();
+    const dedupeKey = input.dedupeKey?.trim() || undefined;
+    if (dedupeKey) {
+      const existing = Array.from(this.deliveries.values()).find((d) => d.dedupeKey === dedupeKey);
+      if (existing) return { ...existing };
+    }
+
     const delivery: EmailDelivery = {
       id: randomUUID(),
       invoiceId: input.invoiceId,
@@ -31,10 +37,16 @@ export class MemoryEmailDeliveryStorage implements EmailDeliveryStorage {
       payload: input.payload,
       createdAt: now,
       updatedAt: now,
+      dedupeKey,
     };
 
     this.deliveries.set(delivery.id, delivery);
     return { ...delivery };
+  }
+
+  public async findByDedupeKey(dedupeKey: string): Promise<EmailDelivery | null> {
+    const found = Array.from(this.deliveries.values()).find((d) => d.dedupeKey === dedupeKey);
+    return found ? { ...found } : null;
   }
 
   public async getDeliveryById(id: string): Promise<EmailDelivery | null> {
@@ -81,6 +93,8 @@ export class MemoryEmailDeliveryStorage implements EmailDeliveryStorage {
       nextAttemptAt?: Date;
       lastAttemptAt?: Date;
       sentAt?: Date;
+      providerMessageId?: string;
+      deliveryReceipt?: import('../types/email').EmailDeliveryReceipt;
     }
   ): Promise<EmailDelivery | null> {
     const existing = this.deliveries.get(id);
@@ -98,6 +112,8 @@ export class MemoryEmailDeliveryStorage implements EmailDeliveryStorage {
       lastAttemptAt: update.lastAttemptAt ?? existing.lastAttemptAt,
       sentAt: update.sentAt ?? existing.sentAt,
       updatedAt: new Date(),
+      providerMessageId: update.providerMessageId ?? existing.providerMessageId,
+      deliveryReceipt: update.deliveryReceipt ?? existing.deliveryReceipt,
     };
 
     this.deliveries.set(id, updated);

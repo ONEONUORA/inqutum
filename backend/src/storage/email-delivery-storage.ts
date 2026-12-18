@@ -8,6 +8,7 @@ import type {
 export interface EmailDeliveryStorage {
   readonly mode: string;
   createDelivery(input: EnqueueEmailInput, initialStatus?: EmailDeliveryStatus): Promise<EmailDelivery>;
+  findByDedupeKey(dedupeKey: string): Promise<EmailDelivery | null>;
   getDeliveryById(id: string): Promise<EmailDelivery | null>;
   listDeliveries(filter?: EmailDeliveryFilter): Promise<EmailDelivery[]>;
   getPendingDeliveries(maxCount?: number, now?: Date): Promise<EmailDelivery[]>;
@@ -21,6 +22,8 @@ export interface EmailDeliveryStorage {
       nextAttemptAt?: Date;
       lastAttemptAt?: Date;
       sentAt?: Date;
+      providerMessageId?: string;
+      deliveryReceipt?: import('../types/email').EmailDeliveryReceipt;
     }
   ): Promise<EmailDelivery | null>;
   resumePausedDeliveries(limit?: number): Promise<number>;

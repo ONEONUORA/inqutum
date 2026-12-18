@@ -9,6 +9,7 @@ import type { EmailDeliveryStorage } from '../storage/email-delivery-storage';
 import { memoryEmailDeliveryStorage } from '../storage/memory-email-delivery-storage';
 import { EmailAntiSpamService, emailAntiSpamService } from './email-anti-spam.service';
 import { quotaManager } from '../domain/quota-management';
+import { createHash } from 'node:crypto';
 
 export interface EmailRetryConfig {
   initialBackoffMs: number;
@@ -111,6 +112,7 @@ export class EmailQueueService {
   public async enqueue(input: EnqueueEmailInput): Promise<{
     success: boolean;
     delivery?: EmailDelivery;
+    duplicate?: boolean;
     error?: string;
     code?: string;
     retryAfterSeconds?: number;
@@ -135,6 +137,15 @@ export class EmailQueueService {
         error: `Outbound email rate limit exceeded for wallet (${rateCheck.currentCount}/${rateCheck.maxAllowed} per hour)`,
         retryAfterSeconds: rateCheck.retryAfterSeconds,
       };
+    }
+
+    const dedupeKey = input.dedupeKey?.trim() || createHash('sha256')
+      .update(`${input.invoiceId}|${input.emailType}|${val.normalized || input.recipientEmail}`)
+      .digest('hex');
+
+    const existing = await this.storage.findByDedupeKey(dedupeKey);
+    if (existing) {
+      return { success: true, duplicate: true, delivery: existing };
     }
 
     // Per-invoice email cap (Issue #31): Enforce max outbound emails per invoice to prevent spam relays
@@ -170,13 +181,14 @@ export class EmailQueueService {
         ...input,
         recipientEmail: val.normalized || input.recipientEmail,
         maxAttempts: input.maxAttempts || this.retryConfig.defaultMaxAttempts,
+        dedupeKey,
       },
       initialStatus
     );
 
     this.antiSpam.recordWalletSend(input.senderWallet);
 
-    return { success: true, delivery };
+    return { success: true, duplicate: false, delivery };
   }
 
   /**
@@ -239,11 +251,20 @@ export class EmailQueueService {
 
       if (result.success) {
         this.antiSpam.recordDelivery();
+        const providerMessageId = result.messageId;
+        const now = new Date();
         return await this.storage.updateDeliveryStatus(delivery.id, {
           status: 'SENT',
           attempts: currentAttempt,
           lastAttemptAt: now,
           sentAt: now,
+          providerMessageId,
+          deliveryReceipt: providerMessageId ? {
+            provider: 'mock',
+            messageId: providerMessageId,
+            receivedAt: now,
+            attempts: currentAttempt,
+          } : undefined,
         });
       }
 

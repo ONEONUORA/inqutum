@@ -204,6 +204,12 @@ CREATE TABLE IF NOT EXISTS email_deliveries (
   sent_at TIMESTAMPTZ
 );
 
+-- Notification deduplication and provider delivery receipts.
+ALTER TABLE email_deliveries ADD COLUMN IF NOT EXISTS dedupe_key VARCHAR(255);
+ALTER TABLE email_deliveries ADD COLUMN IF NOT EXISTS provider_message_id VARCHAR(255);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_email_deliveries_dedupe_key
+  ON email_deliveries(dedupe_key) WHERE dedupe_key IS NOT NULL;
+
 CREATE INDEX IF NOT EXISTS idx_email_deliveries_invoice ON email_deliveries(invoice_id);
 CREATE INDEX IF NOT EXISTS idx_email_deliveries_sender ON email_deliveries(sender_wallet);
 CREATE INDEX IF NOT EXISTS idx_email_deliveries_pending ON email_deliveries(status, next_attempt_at) WHERE status = 'PENDING';

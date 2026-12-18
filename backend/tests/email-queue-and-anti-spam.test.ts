@@ -121,6 +121,31 @@ describe('Phase E: Email Queue, Retry Policy, and Anti-Spam Protection', () => {
   });
 
   describe('Issue #37: Email Delivery Queue, Retry Policy, and Visibility', () => {
+    it('deduplicates notification retries and records a durable delivery receipt', async () => {
+      const input: EnqueueEmailInput = {
+        invoiceId: INVOICE_ID,
+        recipientEmail: 'dedupe@example.com',
+        senderWallet: WALLET_A,
+        emailType: 'PAYMENT_PROOF',
+        subject: 'Deduplicated Payment Proof',
+        dedupeKey: 'payment-proof:0001',
+      };
+
+      const first = await queue.enqueue(input);
+      const retry = await queue.enqueue(input);
+      assert.equal(first.success, true);
+      assert.equal(retry.success, true);
+      assert.equal(retry.duplicate, true);
+      assert.equal(first.delivery!.id, retry.delivery!.id);
+      assert.equal((await storage.listDeliveries({ invoiceId: INVOICE_ID })).length, 1);
+
+      const sent = await queue.processDelivery(first.delivery!.id);
+      assert.equal(sent?.status, 'SENT');
+      assert.equal(sent?.providerMessageId, sent?.deliveryReceipt?.messageId);
+      assert.match(sent?.providerMessageId || '', /^mock-msg-/);
+      assert.equal(sent?.deliveryReceipt?.attempts, 1);
+    });
+
     it('successfully delivers email and records persistent audit fields', async () => {
       const input: EnqueueEmailInput = {
         invoiceId: INVOICE_ID,
