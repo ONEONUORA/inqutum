@@ -8,25 +8,40 @@ import cors from 'cors';
 import path from 'path';
 import dotenv from 'dotenv';
 import { createInvoiceRouter } from './routes/invoice.routes';
-import { createImportRouter } from './routes/import.routes';
+import { createAuditRouter } from './routes/audit.routes';
+import { createExportRouter } from './routes/export.routes';
+import { createStatusRouter } from './routes/status.routes';
+import { horizonProbe } from './ops/dependency-probes';
+import { createNotificationRouter } from './routes/notification.routes';
+import { createObservabilityRouter } from './routes/observability.routes';
 import memoryInvoiceStorage from './storage/memory-invoice-storage';
 import invoiceMemoryService from './services/invoice-memory.service';
 import paymentMonitorService from './services/payment-monitor.service';
 import { createPaymentMonitorRouter } from './routes/payment-monitor.routes';
 import { FilePaymentMonitorCheckpointStore } from './services/payment-monitor-checkpoint';
-import { SELLER_PUBLIC_KEY } from './config/stellar';
+import { SELLER_PUBLIC_KEY, STELLAR_HORIZON_URL } from './config/stellar';
 import { assertSafeEnvironment, configuredFrontendOrigins, corsOptions } from './config/runtime';
 import { healthHandler, readinessHandler } from './health';
+import { securityHeaders } from './security/content-safety';
+import { correlationMiddleware } from './observability/telemetry';
+import { buildUserSafeErrorResponse, classifyError } from './errors/error-taxonomy';
+import { exportMemorySnapshot } from './services/cutover.service';
+import memoryStorage from './storage/memory-storage';
+import { mkdirSync, writeFileSync } from 'fs';
+import { authenticate, requirePermission } from './middleware/access-control';
+import { createDisputeRouter } from './routes/dispute.routes';
+import { createRiskRouter } from './routes/risk.routes';
+import { createFeeRouter } from './routes/fee.routes';
 import { createAuthRouter } from './routes/auth.routes';
 import { createReconciliationRouter } from './routes/reconciliation.routes';
 import { createEmailRouter } from './routes/email.routes';
-import { createCutoverExportRouter } from './routes/cutover.routes';
-import { authenticate, requirePermission } from './middleware/access-control';
-import { exportMemorySnapshot } from './services/cutover.service';
-import memoryStorage from './storage/memory-storage';
 import { createQuotaRouter } from './routes/quota.routes';
 import { createAnalyticsRouter } from './routes/analytics.routes';
-import { mkdirSync, writeFileSync } from 'fs';
+import { createImportRouter } from './routes/import.routes';
+import { createCutoverExportRouter } from './routes/cutover.routes';
+
+import { validateEnvironment } from './config/env-validator';
+import { VERIFICATION_CONTRACT_VERSION } from './services/payment-verification';
 
 dotenv.config();
 assertSafeEnvironment();
@@ -41,8 +56,20 @@ paymentMonitorService.configure({
   ),
 });
 
+// Validate startup environment and secrets safely
+const envCheck = validateEnvironment(process.env, { strict: process.env.NODE_ENV === 'production' });
+if (envCheck.issues.length > 0 && process.env.NODE_ENV !== 'test') {
+  console.warn(`⚠️ Configuration warnings detected:\n  - ${envCheck.issues.join('\n  - ')}`);
+}
+
 const app: Application = express();
-const PORT = process.env.PORT || 3001;
+const PORT = envCheck.validated.PORT || process.env.PORT || 3001;
+
+// Correlation ID & Latency Tracking
+app.use(correlationMiddleware());
+
+// Restrictive security headers on every API response
+app.use(securityHeaders());
 
 // Middleware
 app.use(cors(corsOptions()));
@@ -52,7 +79,7 @@ app.use(express.urlencoded({ extended: true, limit: '16kb' }));
 
 // Request logging
 app.use((req: Request, res: Response, next: NextFunction) => {
-  console.log(`${new Date().toISOString()} - ${req.method} ${req.path}`);
+  console.log(`${new Date().toISOString()} [${req.correlationId}] - ${req.method} ${req.path}`);
   next();
 });
 
@@ -71,16 +98,31 @@ app.get('/', (req: Request, res: Response) => {
 app.get('/api/health', healthHandler(memoryInvoiceStorage.mode));
 app.get('/api/ready', readinessHandler(memoryInvoiceStorage.mode));
 
+// Public, sanitized status of degraded dependencies for end users (#381)
+app.use('/api', createStatusRouter({ probes: { stellar_horizon: horizonProbe(STELLAR_HORIZON_URL) } }));
+
+// Invoice, Audit & Observability routes
+// Restored after #328 dropped them from the MVP server. Wallet sign-in in
+// particular: without /auth/session no wallet session could be issued here,
+// and invoice creation needs one.
 app.use('/api', createAuthRouter());
 app.use('/api', createReconciliationRouter({ storage: memoryInvoiceStorage }));
 app.use('/api', createInvoiceRouter({ storage: memoryInvoiceStorage }));
-app.use('/api', createEmailRouter({ storage: memoryInvoiceStorage }));
+app.use('/api', createEmailRouter());
 app.use('/api', createQuotaRouter());
 app.use('/api', createAnalyticsRouter());
-// Bulk import (issue #53). Dry run by default; opt in with dryRun: false.
 app.use('/api', createImportRouter({ storage: memoryInvoiceStorage }));
 app.use('/api', createPaymentMonitorRouter(paymentMonitorService));
 app.use('/api', createCutoverExportRouter());
+app.use('/api', createAuditRouter({ storage: memoryInvoiceStorage }));
+app.use('/api', createObservabilityRouter({ storage: memoryInvoiceStorage }));
+app.use('/api', createNotificationRouter());
+app.use('/api', createExportRouter({ storage: memoryInvoiceStorage }));
+
+// Settlement disputes and safe counterparty risk summaries (#190, #191)
+app.use('/api', createDisputeRouter());
+app.use('/api', createRiskRouter());
+app.use('/api', createFeeRouter());
 
 // Mock Stellar endpoint (MVP only)
 app.get('/api/stellar/account', authenticate(), requirePermission('stellar:read'), (req: Request, res: Response) => {
@@ -95,10 +137,11 @@ app.get('/api/stellar/account', authenticate(), requirePermission('stellar:read'
       sequence: '12345678',
       subentryCount: 0,
     },
+    correlationId: req.correlationId,
   });
 });
 
-// Error handling middleware
+// User-Safe Error handling middleware with taxonomy and correlation tracking
 app.use((err: Error, req: Request, res: Response, next: NextFunction) => {
   if ((err as any).type === 'entity.too.large' || (err as any).status === 413 || (err as any).statusCode === 413) {
     return res.status(413).json({
@@ -108,21 +151,20 @@ app.use((err: Error, req: Request, res: Response, next: NextFunction) => {
     });
   }
   console.error('Unhandled error:', err);
-  const code = (err as Error & { code?: string }).code;
-  // Keep the shared failure envelope: `success:false` with an optional stable
-  // `code`, the same shape every route and the verify path already use.
-  res.status(code === 'CORS_ORIGIN_DENIED' ? 403 : 500).json({
-    success: false,
-    code,
-    error: err.message || 'Internal server error',
-  });
+  const classified = classifyError(err);
+  const status = (err as any).code === 'CORS_ORIGIN_DENIED' ? 403 : classified.httpStatus || 500;
+  const payload = buildUserSafeErrorResponse(err, req.correlationId);
+
+  res.status(status).json(payload);
 });
 
 // 404 handler
 app.use((req: Request, res: Response) => {
   res.status(404).json({
     success: false,
+    code: 'NOT_FOUND',
     error: 'Endpoint not found',
+    correlationId: req.correlationId,
   });
 });
 

@@ -3,36 +3,68 @@ import stellarController from '../controllers/stellar.controller';
 import paymentMonitorService from '../services/payment-monitor.service';
 import postgresInvoiceStorage from '../storage/postgres-invoice-storage';
 import { createInvoiceRouter } from './invoice.routes';
-import { createImportRouter } from './import.routes';
-import { createPaymentMonitorRouter } from './payment-monitor.routes';
+import { createAuditRouter } from './audit.routes';
+import { createExportRouter } from './export.routes';
+import { createNotificationRouter } from './notification.routes';
+import { createEmailRouter } from './email.routes';
+import { createObservabilityRouter } from './observability.routes';
+import { createJobsRouter } from './jobs.routes';
+import { createOpsRouter } from './ops.routes';
+import { createWebhookRouter } from './webhook.routes';
+import { PostgresJobStore } from '../jobs/postgres-job-store';
+import { pool } from '../config/database';
+import { EmailDeliveryService } from '../notifications/email-delivery';
+import { PostgresCheckpointStore } from '../recovery/side-effect-checkpoint';
 import { healthHandler, readinessHandler } from '../health';
 import { PostgresIdempotencyStore } from '../idempotency/postgres-store';
 import { createAuthRouter } from './auth.routes';
 import { createReconciliationRouter } from './reconciliation.routes';
-import { createEmailRouter } from './email.routes';
 import { authenticate, requirePermission } from '../middleware/access-control';
 import { createQuotaRouter } from './quota.routes';
 import { createAnalyticsRouter } from './analytics.routes';
+import { createDisputeRouter } from './dispute.routes';
+import { createRiskRouter } from './risk.routes';
+import { createFeeRouter } from './fee.routes';
+import { createImportRouter } from './import.routes';
+import { createMergeReviewRouter } from './merge-review.routes';
+import { createPaymentMonitorRouter } from './payment-monitor.routes';
+import { createStatusRouter } from './status.routes';
+import { horizonProbe, postgresProbe } from '../ops/dependency-probes';
+import { STELLAR_HORIZON_URL } from '../config/stellar';
 
-const router = Router();
+const router: Router = Router();
 
 // Health check
 router.get('/health', healthHandler(postgresInvoiceStorage.mode));
 router.get('/ready', readinessHandler(postgresInvoiceStorage.mode));
 
+// Public, sanitized status of degraded dependencies for end users (#381)
+router.use(createStatusRouter({ probes: { postgres: postgresProbe(pool), stellar_horizon: horizonProbe(STELLAR_HORIZON_URL) } }));
+
 // Invoice routes — same handlers the MVP server uses, backed by PostgreSQL
-router.use(
-  createInvoiceRouter({
-    storage: postgresInvoiceStorage,
-    idempotencyStore: new PostgresIdempotencyStore(),
-  })
-);
+router.use(createInvoiceRouter({ storage: postgresInvoiceStorage }));
+router.use(createAuditRouter({ storage: postgresInvoiceStorage }));
+router.use(createObservabilityRouter({ storage: postgresInvoiceStorage }));
+router.use(createNotificationRouter());
+// Keyed sends are checkpointed in Postgres so a crash mid-send is detected after restart (#289).
+router.use(createEmailRouter({ service: new EmailDeliveryService({ checkpoints: new PostgresCheckpointStore(pool) }) }));
+router.use(createExportRouter({ storage: postgresInvoiceStorage }));
+
+const jobStore = new PostgresJobStore(pool);
+router.use(createJobsRouter({ store: jobStore }));
+router.use(createOpsRouter({ storage: postgresInvoiceStorage, jobs: jobStore }));
+
+// Webhook routes (only mounted when WEBHOOK_SIGNING_SECRET is set)
+const webhookRouter = createWebhookRouter({});
+if (webhookRouter) router.use(webhookRouter);
 
 // Bulk import (issue #53). Dry run by default; opt in with dryRun: false.
 router.use(createImportRouter({ storage: postgresInvoiceStorage }));
 
+// Deterministic duplicate detection and merge review (#367)
+router.use(createMergeReviewRouter({ storage: postgresInvoiceStorage }));
+
 // Email delivery & queue routes
-router.use(createEmailRouter({ storage: postgresInvoiceStorage }));
 router.use(createQuotaRouter());
 router.use(createAnalyticsRouter());
 
@@ -41,6 +73,13 @@ router.use(createAuthRouter());
 
 // Read-only reconciliation dry run (operators and services only)
 router.use(createReconciliationRouter({ storage: postgresInvoiceStorage }));
+
+// Settlement disputes and safe counterparty risk summaries (#190, #191)
+router.use(createDisputeRouter());
+router.use(createRiskRouter());
+
+// Fee quotes before submission (#198)
+router.use(createFeeRouter());
 
 // Stellar routes. These proxy Horizon on the server's quota, so they need a
 // signed-in caller rather than being an open relay.

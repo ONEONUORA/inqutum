@@ -233,6 +233,7 @@ export default function InvoiceCard({ invoice, userWallet, onCancel }: InvoiceCa
         )}
         {status === 'PAID' && (
           <button
+            type="button"
             onClick={handleDownloadPDF}
             className="btn btn-primary flex-1 flex items-center justify-center gap-2 text-sm min-w-[120px]"
             aria-label={`Download payment proof for the ${amountLabel} invoice`}
@@ -243,7 +244,9 @@ export default function InvoiceCard({ invoice, userWallet, onCancel }: InvoiceCa
         )}
         {status === 'PAID' && (
           <>
+            {/* aria-disabled, not disabled: the button stays focusable so its reason can be heard. */}
             <button
+              type="button"
               onClick={canEmail ? handleEmailProof : undefined}
               aria-disabled={!canEmail}
               aria-describedby={canEmail ? undefined : emailReasonId}

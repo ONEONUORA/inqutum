@@ -1,76 +1,96 @@
-export type AdapterCode =
-  | 'ADAPTER_SUCCESS'
-  | 'ADAPTER_INVALID_CONFIG'
-  | 'ADAPTER_NOT_SUPPORTED'
-  | 'ADAPTER_UNAVAILABLE';
+/**
+ * Sandbox adapter (issue #81): a fake Horizon that returns canned,
+ * deterministic responses. Nothing here opens a socket or reads a key.
+ */
+import {
+  checkTxHash,
+  failure,
+  verifyHorizonPayment,
+} from '../services/payment-verification';
+import type { ExpectedPayment, VerificationResult, VerifiedPayment } from '../services/payment-verification';
+import { SANDBOX_TRANSACTIONS, SANDBOX_TX_HASHES } from './fixtures';
+import type { SandboxTransaction } from './fixtures';
 
-export type AdapterResult<T> =
-  | { ok: true; code: 'ADAPTER_SUCCESS'; data: T }
-  | { ok: false; code: Exclude<AdapterCode, 'ADAPTER_SUCCESS'>; message: string; recoverable: boolean };
+export class SandboxConfigError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'SandboxConfigError';
+  }
+}
+
+export function isSandboxMode(env: NodeJS.ProcessEnv = process.env): boolean {
+  return env.INQUTUM_SANDBOX === 'true';
+}
+
+/**
+ * Refuses to start a sandbox that is pointed at mainnet or holds a real
+ * secret, so a stray env file cannot turn a test run into a live one.
+ */
+export function assertSandboxSafe(env: NodeJS.ProcessEnv = process.env): void {
+  if ((env.STELLAR_NETWORK || 'TESTNET').toUpperCase() === 'PUBLIC') {
+    throw new SandboxConfigError('Sandbox mode cannot run with STELLAR_NETWORK=PUBLIC');
+  }
+  if (env.SELLER_SECRET_KEY) {
+    throw new SandboxConfigError('Sandbox mode must not be given SELLER_SECRET_KEY');
+  }
+}
+
+export class SandboxHorizon {
+  private readonly transactions = new Map<string, SandboxTransaction>();
+
+  constructor() {
+    for (const [scenario, record] of Object.entries(SANDBOX_TRANSACTIONS)) {
+      this.transactions.set(SANDBOX_TX_HASHES[scenario as keyof typeof SANDBOX_TRANSACTIONS], record);
+    }
+  }
+
+  /** Same shape and failure mode as StellarService.getTransaction. */
+  async getTransaction(txHash: string): Promise<SandboxTransaction> {
+    const record = this.transactions.get(txHash.toLowerCase());
+    if (!record) throw new Error(`Transaction not found: ${txHash}`);
+    return structuredClone(record);
+  }
+
+  /** Mirrors StellarService.verifyPayment, backed by the fixtures instead of Horizon. */
+  async verifyPayment(
+    txHash: string,
+    expected: ExpectedPayment,
+    network = 'TESTNET'
+  ): Promise<VerificationResult<VerifiedPayment>> {
+    const hashCheck = checkTxHash(txHash);
+    if (!hashCheck.ok) return hashCheck;
+
+    let details: SandboxTransaction;
+    try {
+      details = await this.getTransaction(hashCheck.value);
+    } catch {
+      return failure('TRANSACTION_NOT_FOUND');
+    }
+
+    return verifyHorizonPayment({ txHash: hashCheck.value, expected, network, ...details });
+  }
+}
+
+export type AdapterType = 'http' | 'horizon' | 'email';
+const SUPPORTED_ADAPTERS: readonly AdapterType[] = ['http', 'horizon', 'email'];
 
 export interface AdapterConfig {
   type: string;
-  endpoint?: string;
-  timeout?: number;
+  options?: Record<string, unknown>;
 }
 
-export interface AdapterProvider {
-  isAvailable(): Promise<boolean>;
-  execute<T>(operation: string, payload: unknown): Promise<T>;
-}
+export type AdapterResult =
+  | { ok: true; code: 'ADAPTER_SUCCESS'; adapter: { type: AdapterType; options: Record<string, unknown> } }
+  | { ok: false; code: 'ADAPTER_INVALID_CONFIG' | 'ADAPTER_NOT_SUPPORTED'; recoverable: false };
 
-const supportedAdapters = new Set(['http', 'memory', 'database']);
-
-export async function createAdapter(config: AdapterConfig): Promise<AdapterResult<AdapterProvider>> {
-  if (!config.type) {
-    return {
-      ok: false,
-      code: 'ADAPTER_INVALID_CONFIG',
-      message: 'Adapter type is required.',
-      recoverable: false,
-    };
+/** Validates an adapter config against the supported adapter types. */
+export async function createAdapter(config: AdapterConfig): Promise<AdapterResult> {
+  if (!config || typeof config.type !== 'string' || !config.type.trim()) {
+    return { ok: false, code: 'ADAPTER_INVALID_CONFIG', recoverable: false };
   }
-
-  if (!supportedAdapters.has(config.type)) {
-    return {
-      ok: false,
-      code: 'ADAPTER_NOT_SUPPORTED',
-      message: `Adapter type '${config.type}' is not supported.`,
-      recoverable: false,
-    };
+  const type = config.type.trim() as AdapterType;
+  if (!SUPPORTED_ADAPTERS.includes(type)) {
+    return { ok: false, code: 'ADAPTER_NOT_SUPPORTED', recoverable: false };
   }
-
-  try {
-    const provider = buildAdapterProvider(config);
-    const isAvailable = await provider.isAvailable();
-
-    if (!isAvailable) {
-      return {
-        ok: false,
-        code: 'ADAPTER_UNAVAILABLE',
-        message: `Adapter '${config.type}' is not available.`,
-        recoverable: true,
-      };
-    }
-
-    return { ok: true, code: 'ADAPTER_SUCCESS', data: provider };
-  } catch {
-    return {
-      ok: false,
-      code: 'ADAPTER_UNAVAILABLE',
-      message: `Failed to initialize adapter '${config.type}'.`,
-      recoverable: true,
-    };
-  }
-}
-
-function buildAdapterProvider(config: AdapterConfig): AdapterProvider {
-  return {
-    async isAvailable() {
-      return true;
-    },
-    async execute<T>(_operation: string, _payload: unknown): Promise<T> {
-      throw new Error('Adapter not implemented');
-    },
-  };
+  return { ok: true, code: 'ADAPTER_SUCCESS', adapter: { type, options: { ...(config.options ?? {}) } } };
 }

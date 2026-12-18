@@ -36,11 +36,18 @@ export default function DashboardPage() {
   const gate = walletGate({ freighterAvailable, connected, publicKey, network }, EXPECTED_WALLET_NETWORK);
   // Loaded data is tagged with the wallet it belongs to, so a response for a
   // previous seller can never be rendered under the current one.
-  const [loaded, setLoaded] = useState<{ owner: string | null; invoices: any[]; stats: any }>({
+  const [loaded, setLoaded] = useState<{
+    owner: string | null;
+    invoices: any[];
+    stats: any;
+    nextCursor: string | null;
+  }>({
     owner: null,
     invoices: [],
     stats: null,
+    nextCursor: null,
   });
+  const [loadingMore, setLoadingMore] = useState(false);
   const [loading, setLoading] = useState(true);
   const [filter, setFilter] = useState<string>('all');
   const [sortBy, setSortBy] = useState<DashboardSortBy>('newest');
@@ -66,7 +73,7 @@ export default function DashboardPage() {
 
   useEffect(() => {
     if (!gate.ready || !publicKey) {
-      setLoaded({ owner: null, invoices: [], stats: null });
+      setLoaded({ owner: null, invoices: [], stats: null, nextCursor: null });
       setLoading(false);
       return;
     }
@@ -91,6 +98,7 @@ export default function DashboardPage() {
           owner: publicKey,
           invoices: invoicesResult.data,
           stats: statsResult.data[0] || {},
+          nextCursor: invoicesResult.pagination?.nextCursor ?? null,
         });
       } catch (error) {
         if (!active) return;
@@ -126,6 +134,35 @@ export default function DashboardPage() {
       };
     });
     setReloadKey((k) => k + 1);
+  };
+
+  const loadMore = async () => {
+    const cursor = loaded.nextCursor;
+    if (!cursor || !publicKey || loadingMore) return;
+    setLoadingMore(true);
+    try {
+      const page = await invoiceApi.getAll({
+        status: filter === 'all' ? undefined : filter.toUpperCase(),
+        limit: 50,
+        sellerPublicKey: publicKey,
+        cursor,
+      });
+      // Only append onto the page this cursor came from; a filter or wallet
+      // switch in the meantime has already replaced it.
+      setLoaded((prev) =>
+        prev.nextCursor === cursor
+          ? {
+              ...prev,
+              invoices: [...prev.invoices, ...page.data],
+              nextCursor: page.pagination?.nextCursor ?? null,
+            }
+          : prev
+      );
+    } catch (error) {
+      toast.error(apiErrorMessage(error, 'Failed to load more invoices'));
+    } finally {
+      setLoadingMore(false);
+    }
   };
 
   const handleExportCSV = () => {
@@ -475,6 +512,21 @@ export default function DashboardPage() {
                     </li>
                   ))}
                 </ul>
+                {loaded.nextCursor && (
+                  <div className="mt-6 text-center">
+                    {/* aria-disabled keeps focus on the button while the next page loads. */}
+                    <button
+                      type="button"
+                      onClick={() => void loadMore()}
+                      aria-disabled={loadingMore}
+                      aria-busy={loadingMore}
+                      className="btn btn-outline"
+                    >
+                      {loadingMore && <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />}
+                      Load more invoices
+                    </button>
+                  </div>
+                )}
               </section>
             )}
           </>

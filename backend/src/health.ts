@@ -1,6 +1,7 @@
 import type { Request, Response } from 'express';
 import { deploymentReadiness, simulationAllowed } from './config/runtime';
 import { STELLAR_NETWORK } from './config/stellar';
+import { featureFlagSnapshot } from './config/feature-flags';
 
 export type PublicDependencyStatus = 'up' | 'down' | 'degraded' | 'unknown';
 
@@ -48,6 +49,7 @@ export function healthPayload(
     storage,
     network: STELLAR_NETWORK,
     simulationEnabled: simulationAllowed(),
+    features: featureFlagSnapshot(),
     timestamp: new Date().toISOString(),
     dependencies,
   };

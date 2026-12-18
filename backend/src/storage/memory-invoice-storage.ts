@@ -1,14 +1,20 @@
 import { InvoiceMemoryService } from '../services/invoice-memory.service';
 import { CreateInvoiceInput } from '../utils/validation';
+import type { InvoiceCursor } from './invoice-cursor';
 import type { InvoiceStats } from './invoice-stats';
-import type { ReconciliationInvoice, ReconciliationSettlement } from '../domain/reconciliation';
 import type {
-  AuditEvent,
+  AuditEvent as InvoiceAuditEvent,
+  CancelInvoiceOptionsInput,
+  InvoiceStatus,
+  MarkAsPaidOptionsInput,
   InvoiceStorage,
-  MarkAsPaidOptions,
+  OverduePendingInvoices,
   PayerInfo,
   StoredInvoice,
 } from './invoice-storage';
+import type { ReconciliationInvoice, ReconciliationSettlement } from '../domain/reconciliation';
+import { auditStore, AuditEvent, AuditFilter, AuditQueryResult } from '../audit/audit-service';
+import { recordAuditEvent } from '../audit/record-event';
 
 export class MemoryInvoiceStorage implements InvoiceStorage {
   readonly mode = 'in-memory';
@@ -45,13 +51,14 @@ export class MemoryInvoiceStorage implements InvoiceStorage {
     sellerPublicKey: string,
     status?: string,
     limit = 50,
-    offset = 0
+    offset = 0,
+    after?: InvoiceCursor
   ): Promise<StoredInvoice[]> {
-    return this.service.getInvoicesBySeller(sellerPublicKey, status, limit, offset);
+    return this.service.getInvoicesBySeller(sellerPublicKey, status, limit, offset, after);
   }
 
-  async cancelInvoice(id: string, sellerPublicKey?: string): Promise<StoredInvoice> {
-    return this.service.cancelInvoice(id, sellerPublicKey);
+  async cancelInvoice(id: string, options?: CancelInvoiceOptionsInput): Promise<StoredInvoice> {
+    return this.service.cancelInvoice(id, options);
   }
 
   async markAsPaid(
@@ -59,7 +66,7 @@ export class MemoryInvoiceStorage implements InvoiceStorage {
     txHash: string,
     payerPublicKey: string,
     payerInfo?: PayerInfo,
-    options?: MarkAsPaidOptions
+    options?: MarkAsPaidOptionsInput
   ): Promise<StoredInvoice> {
     return this.service.markAsPaid(id, txHash, payerPublicKey, payerInfo, options);
   }
@@ -72,7 +79,15 @@ export class MemoryInvoiceStorage implements InvoiceStorage {
     return this.service.markExpiredInvoices(now);
   }
 
-  async getAuditTrail(invoiceId: string): Promise<AuditEvent[]> {
+  async findOverduePendingInvoices(cutoff: Date, limit: number): Promise<OverduePendingInvoices> {
+    return this.service.findOverduePendingInvoices(cutoff, limit);
+  }
+
+  async getAllInvoices(filter?: { status?: string }): Promise<StoredInvoice[]> {
+    return this.service.getAllInvoices(filter);
+  }
+
+  async getAuditTrail(invoiceId: string): Promise<InvoiceAuditEvent[]> {
     return this.service.getAuditTrail(invoiceId);
   }
 
@@ -80,7 +95,7 @@ export class MemoryInvoiceStorage implements InvoiceStorage {
     return this.service.listInvoicesForReconciliation();
   }
 
-  async listAuditEvents(): Promise<AuditEvent[]> {
+  async listAuditEvents(): Promise<InvoiceAuditEvent[]> {
     return this.service.listAuditEvents();
   }
 
@@ -97,8 +112,20 @@ export class MemoryInvoiceStorage implements InvoiceStorage {
     return this.service.countInvoices();
   }
 
-  async purgeStaleInvoices(options: { maxAgeHours: number; statuses?: any[] }): Promise<number> {
+  async purgeStaleInvoices(options: { maxAgeHours: number; statuses?: InvoiceStatus[] }): Promise<number> {
     return this.service.purgeStaleInvoices(options);
+  }
+
+  async recordAuditEvent(event: Omit<AuditEvent, 'id' | 'timestamp'> & { timestamp?: string }): Promise<AuditEvent> {
+    return recordAuditEvent(event);
+  }
+
+  async getAuditEvents(filter?: AuditFilter): Promise<AuditQueryResult> {
+    return auditStore.queryEvents(filter);
+  }
+
+  async getAuditEventsByInvoice(invoiceId: string): Promise<AuditEvent[]> {
+    return auditStore.getEventsByEntity(invoiceId);
   }
 }
 

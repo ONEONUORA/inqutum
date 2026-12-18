@@ -4,19 +4,23 @@ import { generateInvoiceMemo } from '../utils/memo';
 import { CreateInvoiceInput } from '../utils/validation';
 import type { InvoiceStats } from '../storage/invoice-stats';
 import { calculateInvoiceExpiry } from '../domain/invoice-expiry';
-import {
-  SettlementTimeUnavailableError,
-  type LatePaymentWarningCode,
-  type SettlementContext,
+import type { InvoiceCursor } from '../storage/invoice-cursor';
+import { ConflictError } from '../concurrency/optimistic-lock';
+import type { AuditEvent, InvoiceStatus } from '../storage/invoice-storage';
+import type {
+  LatePaymentWarningCode,
+  SettlementContext,
 } from '../domain/invoice-settlement';
-import {
-  InvalidTransitionError,
-  assertTransition,
-  type InvoiceEvent,
-  type InvoiceStatus,
-} from '../../../shared/invoice-lifecycle';
+import { SettlementTimeUnavailableError } from '../domain/invoice-settlement';
 import { PaymentClaimError } from '../domain/payment-attribution';
-import type { AuditEvent, MarkAsPaidOptions } from '../storage/invoice-storage';
+import { InvalidTransitionError, assertTransition } from '../../../shared/invoice-lifecycle';
+import type { InvoiceEvent } from '../../../shared/invoice-lifecycle';
+import {
+  normalizeCancelOptions,
+  normalizeMarkAsPaidOptions,
+  type CancelInvoiceOptionsInput,
+  type MarkAsPaidOptionsInput,
+} from '../storage/invoice-storage';
 import type { ReconciliationInvoice, ReconciliationSettlement } from '../domain/reconciliation';
 
 // PostgreSQL invoice service. Kept behaviourally identical to
@@ -60,6 +64,7 @@ export interface Invoice {
   latePaymentWarningCode?: LatePaymentWarningCode;
   expiresAt: Date;
   metadata?: any;
+  version?: number;
 }
 
 export class InvoiceService {
@@ -81,8 +86,8 @@ export class InvoiceService {
       INSERT INTO invoices (
         id, seller_public_key, seller_name, seller_email, amount,
         asset_code, asset_issuer, memo, description, customer_name,
-        customer_email, status, expires_at, external_id
-      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+        customer_email, status, expires_at, version
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, 1)
       RETURNING *
     `;
 
@@ -222,9 +227,14 @@ export class InvoiceService {
     txHash: string,
     payerPublicKey: string,
     payerInfo?: { payerName?: string; payerEmail?: string },
-    options?: MarkAsPaidOptions
+    options?: MarkAsPaidOptionsInput
   ): Promise<Invoice> {
-    const settledAt = options?.settledAt ?? null;
+    const { settledAt, expectedVersion } = normalizeMarkAsPaidOptions(options);
+    // One statement settles the invoice and records PAYMENT_CONFIRMED, so the
+    // audit row can never be missing for a settled invoice. PENDING settles on
+    // time; CANCELLED settles late only with a ledger close time (restored from
+    // before #328). `version` is bumped on every settlement and, when the caller
+    // read one, must still match (optimistic locking, #328).
     const query = `
       WITH settled AS (
         UPDATE invoices
@@ -246,12 +256,14 @@ export class InvoiceService {
             late_payment_warning_code = CASE
               WHEN status = 'CANCELLED' AND $6::timestamptz >= cancelled_at THEN 'PAYMENT_RECEIVED_AFTER_CANCEL'
               ELSE NULL
-            END
+            END,
+            version = version + 1
         WHERE id = $1
           AND (
             (status = 'PENDING' AND expires_at > NOW())
             OR (status = 'CANCELLED' AND cancelled_at IS NOT NULL AND $6::timestamptz IS NOT NULL)
           )
+          AND ($7::integer IS NULL OR version = $7)
         RETURNING *
       ),
       payment_event AS (
@@ -272,22 +284,27 @@ export class InvoiceService {
       )
       SELECT * FROM settled
     `;
+    const params = [
+      invoiceId,
+      txHash,
+      payerPublicKey,
+      payerInfo?.payerName || null,
+      payerInfo?.payerEmail || null,
+      settledAt ?? null,
+      expectedVersion ?? null,
+    ];
 
     try {
-      const result = await this.db.query(query, [
-        invoiceId,
-        txHash,
-        payerPublicKey,
-        payerInfo?.payerName || null,
-        payerInfo?.payerEmail || null,
-        settledAt,
-      ]);
+      const result = await this.db.query(query, params);
 
       if (result.rows.length === 0) {
         const existing = await this.db.query('SELECT * FROM invoices WHERE id = $1', [invoiceId]);
         const row = existing.rows[0];
         if (!row) {
           throw new Error('Invoice not found');
+        }
+        if (expectedVersion !== undefined && row.version !== expectedVersion) {
+          throw new ConflictError(row.version, expectedVersion);
         }
         if (row.status === 'CANCELLED' && !settledAt) {
           throw new SettlementTimeUnavailableError();
@@ -300,8 +317,7 @@ export class InvoiceService {
         const current: string = pastExpiry ? 'EXPIRED' : row.status;
         const event: InvoiceEvent = current === 'CANCELLED' ? 'SETTLE_AFTER_CANCEL' : 'SETTLE';
         assertTransition(current, event);
-        // Unreachable when the lifecycle and the UPDATE's WHERE clause agree;
-        // reaching it means they drifted, which must not pass silently.
+        // Unreachable when the lifecycle and the UPDATE's WHERE clause agree.
         throw new InvalidTransitionError(current, 'PAID', event);
       }
 
@@ -337,7 +353,8 @@ export class InvoiceService {
     sellerPublicKey: string,
     status?: string,
     limit: number = 50,
-    offset: number = 0
+    offset: number = 0,
+    after?: InvoiceCursor
   ): Promise<Invoice[]> {
     if (!sellerPublicKey) {
       throw new Error('Seller public key is required');
@@ -353,7 +370,16 @@ export class InvoiceService {
       params.push(status);
     }
 
-    query += ' ORDER BY created_at DESC LIMIT $' + (params.length + 1) + ' OFFSET $' + (params.length + 2);
+    // created_at is truncated to ms so the cursor (a JS Date) compares exactly.
+    // ponytail: truncation defeats idx_invoices_seller_created_at for the sort; per-seller
+    // lists are small. Add an expression index on date_trunc if a seller reaches ~100k rows.
+    const sortKey = "date_trunc('milliseconds', created_at)";
+    if (after) {
+      query += ` AND (${sortKey}, id) < ($${params.length + 1}::timestamptz, $${params.length + 2}::uuid)`;
+      params.push(after.createdAt.toISOString(), after.id);
+    }
+
+    query += ` ORDER BY ${sortKey} DESC, id DESC LIMIT $${params.length + 1} OFFSET $${params.length + 2}`;
     params.push(limit, offset);
 
     const result = await this.db.query(query, params);
@@ -363,17 +389,22 @@ export class InvoiceService {
   /**
    * Cancel an invoice
    */
-  async cancelInvoice(invoiceId: string, sellerPublicKey?: string): Promise<Invoice> {
+  async cancelInvoice(invoiceId: string, options?: CancelInvoiceOptionsInput): Promise<Invoice> {
+    const { sellerPublicKey, expectedVersion } = normalizeCancelOptions(options);
     await this.markExpiredInvoices();
 
-    const query = `
-      UPDATE invoices 
-      SET status = 'CANCELLED', cancelled_at = NOW()
-      WHERE id = $1 AND status = 'PENDING' AND ($2::text IS NULL OR seller_public_key = $2)
-      RETURNING *
-    `;
-
-    const result = await this.db.query(query, [invoiceId, sellerPublicKey || null]);
+    const result = await this.db.query(
+      `
+        UPDATE invoices
+        SET status = 'CANCELLED', cancelled_at = NOW(), version = version + 1
+        WHERE id = $1
+          AND status = 'PENDING'
+          AND ($2::text IS NULL OR seller_public_key = $2)
+          AND ($3::integer IS NULL OR version = $3)
+        RETURNING *
+      `,
+      [invoiceId, sellerPublicKey ?? null, expectedVersion ?? null]
+    );
 
     if (result.rows.length === 0) {
       const existing = await this.db.query('SELECT * FROM invoices WHERE id = $1', [invoiceId]);
@@ -384,6 +415,9 @@ export class InvoiceService {
       if (sellerPublicKey && row.seller_public_key !== sellerPublicKey) {
         throw new Error('Unauthorized: only the seller can cancel this invoice');
       }
+      if (expectedVersion !== undefined && row.version !== expectedVersion) {
+        throw new ConflictError(row.version, expectedVersion);
+      }
       // Same refusal the memory store gives for a cancel the lifecycle forbids.
       assertTransition(row.status, 'CANCEL');
       throw new InvalidTransitionError(row.status, 'CANCELLED', 'CANCEL');
@@ -392,7 +426,7 @@ export class InvoiceService {
     await this.recordLifecycleEvent(invoiceId, 'INVOICE_CANCELLED', {
       from: 'PENDING',
       to: 'CANCELLED',
-      actor: sellerPublicKey,
+      actor: result.rows[0].seller_public_key,
     });
     return this.mapRowToInvoice(result.rows[0]);
   }
@@ -400,6 +434,29 @@ export class InvoiceService {
   /**
    * Mark expired invoices
    */
+  /** Read-only: PENDING rows past expiry that no sweep has transitioned yet. */
+  async findOverduePendingInvoices(
+    cutoff: Date,
+    limit: number
+  ): Promise<{ total: number; invoices: Array<Pick<Invoice, 'id' | 'sellerPublicKey' | 'expiresAt'>> }> {
+    const result = await this.db.query(
+      `SELECT id, seller_public_key, expires_at, COUNT(*) OVER () AS total
+       FROM invoices
+       WHERE status = 'PENDING' AND expires_at <= $1
+       ORDER BY expires_at ASC
+       LIMIT $2`,
+      [cutoff, limit]
+    );
+    return {
+      total: Number(result.rows[0]?.total ?? 0),
+      invoices: result.rows.map((row) => ({
+        id: row.id,
+        sellerPublicKey: row.seller_public_key,
+        expiresAt: new Date(row.expires_at),
+      })),
+    };
+  }
+
   async markExpiredInvoices(now: Date = new Date()): Promise<number> {
     const query = `
       UPDATE invoices 
@@ -426,6 +483,18 @@ export class InvoiceService {
     `;
 
     await this.db.query(query, [invoiceId, eventType, JSON.stringify(eventData)]);
+  }
+
+  async getAllInvoices(filter?: { status?: string }): Promise<Invoice[]> {
+    let query = 'SELECT * FROM invoices';
+    const params: any[] = [];
+    if (filter?.status) {
+      query += ' WHERE status = $1';
+      params.push(filter.status);
+    }
+    query += ' ORDER BY created_at DESC';
+    const result = await this.db.query(query, params);
+    return result.rows.map((row) => this.mapRowToInvoice(row));
   }
 
   /**
@@ -637,6 +706,7 @@ export class InvoiceService {
       latePaymentWarningCode: row.late_payment_warning_code,
       expiresAt: row.expires_at,
       metadata: row.metadata,
+      version: row.version ?? 1,
     };
   }
 

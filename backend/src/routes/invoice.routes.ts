@@ -44,6 +44,8 @@ export interface InvoiceRouterOptions extends InvoiceHandlerOptions {
  *   POST   /invoices/:id/verify
  *   POST   /invoices/:id/simulate-payment
  *   GET    /invoices/:id/audit
+ *   GET    /invoices/:id/email-preview
+ *   POST   /invoices/:id/send-email
  *
  * The four writes (create, cancel, verify, simulate) honour an optional
  * `Idempotency-Key` header; see docs/IDEMPOTENCY.md.
@@ -195,6 +197,11 @@ export function createInvoiceRouter(options: InvoiceRouterOptions): Router {
     retrySafe,
     handlers.simulatePayment
   );
+
+  // Invoice email (#58). Open to the payer like the pay page itself; the
+  // handlers render only the invoice's own non-sensitive fields.
+  router.get('/invoices/:id/email-preview', requirePermission('invoice:email'), handlers.getEmailPreview);
+  router.post('/invoices/:id/send-email', requirePermission('invoice:email'), retrySafe, handlers.sendInvoiceEmail);
 
   return router;
 }

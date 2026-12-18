@@ -4,10 +4,17 @@ import { generatePublicInvoiceId } from '../utils/memory-public-id';
 import { CreateInvoiceInput } from '../utils/validation';
 import memoryStorage, { MemoryStorage, MemoryPaymentEvent } from '../storage/memory-storage';
 import { calculateInvoiceExpiry } from '../domain/invoice-expiry';
-import type { AuditEvent, StoredInvoice } from '../storage/invoice-storage';
+import type { StoredInvoice } from '../storage/invoice-storage';
+import { compareNewestFirst, isAfterCursor, type InvoiceCursor } from '../storage/invoice-cursor';
 import type { InvoiceStats } from '../storage/invoice-stats';
 import type { ReconciliationInvoice } from '../domain/reconciliation';
-import type { MarkAsPaidOptions, PayerInfo } from '../storage/invoice-storage';
+import type {
+  AuditEvent,
+  CancelInvoiceOptionsInput,
+  InvoiceStatus,
+  MarkAsPaidOptionsInput,
+  PayerInfo,
+} from '../storage/invoice-storage';
 
 /**
  * How many times invoice creation re-draws a memo before giving up.
@@ -51,7 +58,9 @@ export class InvoiceMemoryService {
       externalId: input.externalId,
     });
 
-    console.log('✅ Invoice created:', invoice.id);
+    if (process.env.NODE_ENV !== 'test') {
+      console.log('✅ Invoice created:', invoice.id);
+    }
     return invoice;
   }
 
@@ -117,7 +126,7 @@ export class InvoiceMemoryService {
     txHash: string,
     payerPublicKey: string,
     payerInfo?: PayerInfo,
-    options?: MarkAsPaidOptions
+    options?: MarkAsPaidOptionsInput
   ): Promise<StoredInvoice> {
     const invoice = this.storage.markAsPaid(invoiceId, txHash, payerPublicKey, payerInfo, options);
 
@@ -133,7 +142,8 @@ export class InvoiceMemoryService {
     sellerPublicKey: string,
     status?: string,
     limit: number = 50,
-    offset: number = 0
+    offset: number = 0,
+    after?: InvoiceCursor
   ): Promise<StoredInvoice[]> {
     let invoices = this.storage.getAllInvoices(status ? { status } : undefined);
 
@@ -141,16 +151,43 @@ export class InvoiceMemoryService {
       invoices = invoices.filter((inv) => inv.sellerPublicKey === sellerPublicKey);
     }
 
+    invoices.sort(compareNewestFirst);
+    if (after) invoices = invoices.filter((inv) => isAfterCursor(inv, after));
+
     return invoices.slice(offset, offset + limit);
   }
 
-  async cancelInvoice(invoiceId: string, sellerPublicKey?: string): Promise<StoredInvoice> {
-    const updated = this.storage.cancelInvoice(invoiceId, sellerPublicKey);
+  /**
+   * Delegates to the store's cancel so the lifecycle check, `cancelledAt` and
+   * the INVOICE_CANCELLED event apply here too (#328 had bypassed them).
+   */
+  async cancelInvoice(invoiceId: string, options?: CancelInvoiceOptionsInput): Promise<StoredInvoice> {
+    const updated = this.storage.cancelInvoice(invoiceId, options);
     if (!updated) {
       throw new Error('Invoice not found');
     }
     return updated;
   }
+
+  async findOverduePendingInvoices(cutoff: Date, limit: number) {
+    const overdue = this.storage.findOverduePending(cutoff);
+    return { total: overdue.length, invoices: overdue.slice(0, limit) };
+  }
+
+  async markExpiredInvoices(now?: Date): Promise<number> {
+    return this.storage.markExpiredInvoices(now);
+  }
+
+  async getInvoiceStats(sellerPublicKey: string): Promise<InvoiceStats[]> {
+    return [this.storage.getStats(sellerPublicKey)];
+  }
+
+  async getAllInvoices(filter?: { status?: string }): Promise<StoredInvoice[]> {
+    return this.storage.getAllInvoices(filter);
+  }
+
+  // The wrappers below were dropped by #328 while their callers (payment
+  // monitor, audit route, reconciliation, retention) kept using them.
 
   async logPaymentEvent(invoiceId: string, eventType: string, eventData: any): Promise<void> {
     this.storage.logPaymentEvent(invoiceId, eventType, eventData);
@@ -176,19 +213,11 @@ export class InvoiceMemoryService {
     return this.storage.getPaymentEvents(invoiceId);
   }
 
-  async markExpiredInvoices(now?: Date): Promise<number> {
-    return this.storage.markExpiredInvoices(now);
-  }
-
-  async getInvoiceStats(sellerPublicKey: string): Promise<InvoiceStats[]> {
-    return [this.storage.getStats(sellerPublicKey)];
-  }
-
   async countInvoices(): Promise<number> {
     return this.storage.countInvoices();
   }
 
-  async purgeStaleInvoices(options: { maxAgeHours: number; statuses?: any[] }): Promise<number> {
+  async purgeStaleInvoices(options: { maxAgeHours: number; statuses?: InvoiceStatus[] }): Promise<number> {
     return this.storage.purgeStaleInvoices(options);
   }
 }

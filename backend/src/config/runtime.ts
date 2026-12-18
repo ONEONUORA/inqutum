@@ -14,6 +14,7 @@ export interface ReadinessCheck {
 }
 
 function normalizeOrigin(value: string): string | null {
+  if (!value || typeof value !== 'string') return null;
   try {
     const url = new URL(value.trim());
     if (!['http:', 'https:'].includes(url.protocol) || url.pathname !== '/') return null;
@@ -24,9 +25,10 @@ function normalizeOrigin(value: string): string | null {
 }
 
 export function configuredFrontendOrigins(
-  env: RuntimeEnvironment = process.env
+  env: RuntimeEnvironment = process.env || {}
 ): string[] {
-  const candidates = [env.FRONTEND_URL, ...(env.FRONTEND_URLS || '').split(',')]
+  const safeEnv = env || {};
+  const candidates = [safeEnv.FRONTEND_URL, ...(safeEnv.FRONTEND_URLS || '').split(',')]
     .map(value => value?.trim())
     .filter((value): value is string => Boolean(value));
 
@@ -34,24 +36,26 @@ export function configuredFrontendOrigins(
     .map(normalizeOrigin)
     .filter((value): value is string => Boolean(value));
 
-  if (origins.length === 0 && env.NODE_ENV !== 'production') {
+  if (origins.length === 0 && safeEnv.NODE_ENV !== 'production') {
     origins.push('http://localhost:3000');
   }
 
   return [...new Set(origins)];
 }
 
-export function isDemoEnvironment(env: RuntimeEnvironment = process.env): boolean {
-  return env.DEMO_MODE === 'true' || env.PUBLIC_DEMO === 'true' || env.NODE_ENV === 'demo';
+/** Public demo deployments (DEMO_MODE, PUBLIC_DEMO or NODE_ENV=demo). */
+export function isDemoEnvironment(env: RuntimeEnvironment = process.env || {}): boolean {
+  const safeEnv = env || {};
+  return safeEnv.DEMO_MODE === 'true' || safeEnv.PUBLIC_DEMO === 'true' || safeEnv.NODE_ENV === 'demo';
 }
 
-export function simulationAllowed(env: RuntimeEnvironment = process.env): boolean {
+/** Simulated payments are never allowed in production or on a public demo. */
+export function simulationAllowed(env: RuntimeEnvironment = process.env || {}): boolean {
+  const safeEnv = env || {};
   return (
-    env.NODE_ENV !== 'production' &&
-    env.NODE_ENV !== 'demo' &&
-    env.DEMO_MODE !== 'true' &&
-    env.PUBLIC_DEMO !== 'true' &&
-    env.ALLOW_SIMULATE === 'true'
+    safeEnv.NODE_ENV !== 'production' &&
+    !isDemoEnvironment(safeEnv) &&
+    safeEnv.ALLOW_SIMULATE === 'true'
   );
 }
 
@@ -59,16 +63,14 @@ export function simulationAllowed(env: RuntimeEnvironment = process.env): boolea
  * Hard fail at boot if sensitive simulation flags are set in production or public demo environments.
  * Prevents catastrophic fake-payment exposure on live deployments.
  */
-export function assertSafeEnvironment(env: RuntimeEnvironment = process.env): void {
-  if (env.NODE_ENV === 'production' && env.ALLOW_SIMULATE === 'true') {
+export function assertSafeEnvironment(env: RuntimeEnvironment = process.env || {}): void {
+  const safeEnv = env || {};
+  if (safeEnv.NODE_ENV === 'production' && safeEnv.ALLOW_SIMULATE === 'true') {
     throw new Error(
       'CRITICAL SECURITY CONFIGURATION ERROR: ALLOW_SIMULATE=true is strictly forbidden when NODE_ENV=production. Refusing to boot server.'
     );
   }
-  if (
-    (env.DEMO_MODE === 'true' || env.PUBLIC_DEMO === 'true' || env.NODE_ENV === 'demo') &&
-    env.ALLOW_SIMULATE === 'true'
-  ) {
+  if (isDemoEnvironment(safeEnv) && safeEnv.ALLOW_SIMULATE === 'true') {
     throw new Error(
       'CRITICAL SECURITY CONFIGURATION ERROR: ALLOW_SIMULATE=true is strictly forbidden in public demo environments. Refusing to boot server.'
     );
@@ -76,16 +78,17 @@ export function assertSafeEnvironment(env: RuntimeEnvironment = process.env): vo
 }
 
 export function deploymentReadiness(
-  env: RuntimeEnvironment = process.env
+  env: RuntimeEnvironment = process.env || {}
 ): ReadinessCheck {
-  const network = (env.STELLAR_NETWORK || 'TESTNET').toUpperCase();
-  const horizonUrl = env.STELLAR_HORIZON_URL ||
+  const safeEnv = env || {};
+  const network = (safeEnv.STELLAR_NETWORK || 'TESTNET').toUpperCase();
+  const horizonUrl = safeEnv.STELLAR_HORIZON_URL ||
     (network === 'TESTNET'
       ? 'https://horizon-testnet.stellar.org'
       : 'https://horizon.stellar.org');
   const checks = {
-    frontendOrigins: configuredFrontendOrigins(env).length > 0,
-    simulationDisabled: env.ALLOW_SIMULATE !== 'true',
+    frontendOrigins: configuredFrontendOrigins(safeEnv).length > 0,
+    simulationDisabled: safeEnv.ALLOW_SIMULATE !== 'true',
     stellarNetwork: network === 'TESTNET' || network === 'PUBLIC',
     horizonUrl: /^https:\/\//i.test(horizonUrl),
   };
@@ -99,19 +102,21 @@ export function deploymentReadiness(
   return { ready: Object.values(checks).every(Boolean), checks, reasons };
 }
 
-export function corsOptions(env: RuntimeEnvironment = process.env): CorsOptions {
+export function corsOptions(env: RuntimeEnvironment = process.env || {}): CorsOptions {
+  const safeEnv = env || {};
   return {
     credentials: true,
     methods: ['GET', 'POST', 'OPTIONS'],
-    allowedHeaders: ['Content-Type', 'Accept', 'Authorization', 'Idempotency-Key'],
-    exposedHeaders: ['Idempotent-Replayed', 'Retry-After'],
+    // Idempotency-Key lets a browser retry POST /invoices/:id/send-email safely (#289).
+    allowedHeaders: ['Content-Type', 'Accept', 'X-Correlation-ID', 'X-Request-ID', 'Idempotency-Key'],
+    exposedHeaders: ['X-Correlation-ID', 'X-Request-ID'],
     maxAge: 86400,
     origin(origin, callback) {
       // Health checks, curl and server-to-server calls do not carry Origin.
       if (!origin) return callback(null, true);
 
       const normalized = normalizeOrigin(origin);
-      if (normalized && configuredFrontendOrigins(env).includes(normalized)) {
+      if (normalized && configuredFrontendOrigins(safeEnv).includes(normalized)) {
         return callback(null, true);
       }
 

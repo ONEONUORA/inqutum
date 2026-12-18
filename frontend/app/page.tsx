@@ -2,7 +2,7 @@
 
 import { useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
-import { motion } from 'motion/react';
+import { MotionConfig, motion } from 'motion/react';
 // InvoiceForm surfaces submit failures through apiErrorMessage, which maps any
 // stable verification code to one canonical message across the whole app.
 import InvoiceForm from '@/components/InvoiceForm';
@@ -56,6 +56,9 @@ export default function HomePage() {
   };
 
   return (
+    // `reducedMotion="user"` makes the hero entrance and scroll reveals honour
+    // prefers-reduced-motion: transforms are skipped, opacity still fades in.
+    <MotionConfig reducedMotion="user">
     <div className="min-h-screen bg-[var(--paper)] text-[var(--ink)]">
       <header className="fixed top-0 left-0 right-0 z-50 premium-header">
         <div className="max-w-6xl mx-auto px-5 sm:px-8 h-16 flex items-center justify-between">
@@ -378,5 +381,6 @@ export default function HomePage() {
         </div>
       </footer>
     </div>
+    </MotionConfig>
   );
 }

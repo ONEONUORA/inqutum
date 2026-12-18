@@ -2,20 +2,20 @@ import { v4 as uuidv4 } from 'uuid';
 import { calculateInvoiceStats } from './invoice-stats';
 import type { InvoiceStats } from './invoice-stats';
 import { isPendingInvoiceExpired } from '../domain/invoice-expiry';
+import type {
+  AuditEvent,
+  CancelInvoiceOptionsInput,
+  InvoiceStatus,
+  MarkAsPaidOptionsInput,
+  StoredInvoice,
+} from './invoice-storage';
+import { normalizeCancelOptions, normalizeMarkAsPaidOptions } from './invoice-storage';
 import { settlementFieldsForInvoice } from '../domain/invoice-settlement';
-import {
-  InvalidTransitionError,
-  assertTransition,
-  canTransition,
-} from '../../../shared/invoice-lifecycle';
-import type { InvoiceEvent } from '../../../shared/invoice-lifecycle';
-import {
-  MemoCollisionError,
-  PaymentClaimError,
-  PaymentClaimIndex,
-} from '../domain/payment-attribution';
+import { checkVersion } from '../concurrency/optimistic-lock';
+import { MemoCollisionError, PaymentClaimError, PaymentClaimIndex } from '../domain/payment-attribution';
 import type { PaymentClaim } from '../domain/payment-attribution';
-import type { AuditEvent, InvoiceStatus, MarkAsPaidOptions, StoredInvoice } from './invoice-storage';
+import { InvalidTransitionError, assertTransition } from '../../../shared/invoice-lifecycle';
+import type { InvoiceEvent } from '../../../shared/invoice-lifecycle';
 
 export interface MemoryPaymentEvent {
   id: string;
@@ -40,8 +40,19 @@ class MemoryStorage {
   private lifecycleEvents: MemoryPaymentEvent[] = [];
 
   createInvoice(data: Partial<Invoice>): Invoice {
+    // The memo index is keyed by memo, so a second invoice carrying the same
+    // memo would overwrite the first one's entry and leave it unreachable by
+    // the payment monitor. Refuse first, so creation can draw another memo.
+    if (data.memo && this.invoicesByMemo.has(data.memo)) {
+      throw new MemoCollisionError(data.memo);
+    }
+    const id = data.id || uuidv4();
+    if (this.invoices.has(id)) {
+      throw new Error(`Duplicate invoice ID collision: ${id}`);
+    }
+
     const invoice: Invoice = {
-      id: data.id || uuidv4(),
+      id,
       sellerPublicKey: data.sellerPublicKey!,
       sellerName: data.sellerName,
       sellerEmail: data.sellerEmail,
@@ -59,14 +70,8 @@ class MemoryStorage {
       createdAt: new Date(),
       expiresAt: data.expiresAt || new Date(Date.now() + 7 * 24 * 60 * 60 * 1000),
       metadata: data.metadata,
+      version: 1,
     };
-
-    // The memo index is keyed by memo, so a second invoice carrying the same
-    // memo would overwrite the first one's entry and leave it unreachable by
-    // the payment monitor. Refuse instead, and let creation draw another memo.
-    if (this.invoicesByMemo.has(invoice.memo)) {
-      throw new MemoCollisionError(invoice.memo);
-    }
 
     this.invoices.set(invoice.id, invoice);
     this.invoicesByMemo.set(invoice.memo, invoice.id);
@@ -77,7 +82,9 @@ class MemoryStorage {
     }
     this.recordLifecycleEvent(invoice.id, 'INVOICE_CREATED', { to: 'PENDING' });
 
-    console.log('✅ Invoice created in memory:', invoice.id);
+    if (process.env.NODE_ENV !== 'test') {
+      console.log('✅ Invoice created in memory:', invoice.id);
+    }
     return invoice;
   }
 
@@ -145,17 +152,13 @@ class MemoryStorage {
   }
 
   // Update invoice
-  updateInvoice(id: string, updates: Partial<Invoice>): Invoice | undefined {
+  updateInvoice(id: string, updates: Partial<Invoice>, expectedVersion?: number): Invoice | undefined {
     const invoice = this.invoices.get(id);
     if (!invoice) return undefined;
 
-    // Last line of defence: whatever the caller intended, a status write that
-    // the lifecycle does not allow never reaches the record.
-    if (updates.status && updates.status !== invoice.status && !canTransition(invoice.status, updates.status)) {
-      throw new InvalidTransitionError(invoice.status, updates.status);
-    }
+    checkVersion(expectedVersion, invoice.version ?? 1);
 
-    const updated = { ...invoice, ...updates };
+    const updated = { ...invoice, ...updates, version: (invoice.version ?? 1) + 1 };
     this.invoices.set(id, updated);
 
     console.log('✅ Invoice updated:', id);
@@ -163,7 +166,8 @@ class MemoryStorage {
   }
 
   // Cancel invoice
-  cancelInvoice(id: string, sellerPublicKey?: string): Invoice | undefined {
+  cancelInvoice(id: string, options?: CancelInvoiceOptionsInput): Invoice | undefined {
+    const { sellerPublicKey, expectedVersion } = normalizeCancelOptions(options);
     this.markExpiredInvoices();
     const invoice = this.invoices.get(id);
     if (!invoice) return undefined;
@@ -171,7 +175,7 @@ class MemoryStorage {
       throw new Error('Unauthorized: only the seller can cancel this invoice');
     }
     const to = assertTransition(invoice.status, 'CANCEL');
-    const updated = this.updateInvoice(id, { status: to, cancelledAt: new Date() });
+    const updated = this.updateInvoice(id, { status: to, cancelledAt: new Date() }, expectedVersion);
     if (updated) {
       this.recordLifecycleEvent(id, 'INVOICE_CANCELLED', {
         from: invoice.status,
@@ -188,8 +192,9 @@ class MemoryStorage {
     txHash: string,
     payerPublicKey: string,
     payerInfo?: { payerName?: string; payerEmail?: string },
-    options: MarkAsPaidOptions = {}
+    options?: MarkAsPaidOptionsInput
   ): Invoice | undefined {
+    const { settledAt, expectedVersion } = normalizeMarkAsPaidOptions(options);
     this.markExpiredInvoices();
     const now = new Date();
     const invoice = this.invoices.get(id);
@@ -203,15 +208,16 @@ class MemoryStorage {
       throw new InvalidTransitionError('EXPIRED', to, event);
     }
 
+    // An on-time payment settles now unless the ledger time is known; a late
+    // one (after cancel) needs the ledger time, or it cannot be classified.
     const settlement = settlementFieldsForInvoice(
       invoice,
-      options.settledAt ?? (invoice.status === 'PENDING' ? now : undefined)
+      settledAt ?? (invoice.status === 'PENDING' ? now : undefined)
     );
 
-    // One transaction settles one invoice. The claim below reads and records in
-    // the same synchronous step, so a second caller holding the same hash gets a
-    // decision here rather than a second PAID transition. A replay against this
-    // same invoice falls back to the "already processed" contract above.
+    // One transaction settles one invoice. The claim reads and records in the
+    // same synchronous step, so a second caller holding the same hash gets a
+    // decision here rather than a second PAID transition.
     const decision = this.paymentClaims.claim(txHash, id, now);
     if (decision.kind === 'conflict') {
       throw new PaymentClaimError(txHash, id, decision.claim.invoiceId);
@@ -230,7 +236,7 @@ class MemoryStorage {
       settlementContext: settlement.settlementContext,
       priorStatus: settlement.priorStatus,
       latePaymentWarningCode: settlement.latePaymentWarningCode,
-    });
+    }, expectedVersion);
 
     if (updated) {
       this.logPaymentEvent(id, 'PAYMENT_CONFIRMED', {
@@ -242,7 +248,6 @@ class MemoryStorage {
         latePaymentWarningCode: settlement.latePaymentWarningCode,
       });
     }
-
     return updated;
   }
 
@@ -265,6 +270,13 @@ class MemoryStorage {
   }
 
   // Mark expired invoices
+  /** Overdue PENDING invoices, without transitioning them. */
+  findOverduePending(cutoff: Date): Invoice[] {
+    return Array.from(this.invoices.values())
+      .filter((invoice) => isPendingInvoiceExpired(invoice, cutoff))
+      .sort((a, b) => a.expiresAt.getTime() - b.expiresAt.getTime());
+  }
+
   markExpiredInvoices(now: Date = new Date()): number {
     let count = 0;
 

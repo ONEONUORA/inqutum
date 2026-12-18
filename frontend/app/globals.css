@@ -177,7 +177,16 @@ body {
   .input:focus {
     outline: none;
     border-color: var(--teal);
-    box-shadow: 0 0 0 1px rgba(15, 118, 110, 0.3);
+    box-shadow: 0 0 0 1px var(--teal);
+  }
+
+  .input[aria-invalid='true'] {
+    border-color: #b91c1c;
+  }
+
+  .field-error {
+    @apply mt-1 text-sm;
+    color: #b91c1c;
   }
 
   .label {
